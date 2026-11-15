@@ -107,6 +107,7 @@ button.ghost{background:#263238}
 .acts{display:flex;gap:8px;margin:0 0 14px;flex-wrap:wrap}
 .acts button{flex:1;min-width:30%;border:0;border-radius:16px;padding:12px 8px;font-size:14px;font-weight:800;background:#1e88e5;color:#fff;cursor:pointer}
 #btn_shot{background:#00838f}
+#btn_rec{background:#d84315}
 #btn_screen{background:#5d4037}
 #btn_files{background:#6a1b9a}
 .fmodal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:20;padding:16px;overflow:auto}
@@ -159,6 +160,7 @@ button.ghost{background:#263238}
 <div class="acts">
   <button id="btn_flip" type="button">تبديل الكاميرا</button>
   <button id="btn_shot" type="button">التقاط صورة</button>
+  <button id="btn_rec" type="button">تسجيل فيديو</button>
   <button id="btn_screen" type="button">لقطة الشاشة</button>
   <button id="btn_files" type="button">ملفات الهاتف</button>
 </div>
@@ -187,6 +189,7 @@ button.ghost{background:#263238}
   var img, fpsEl, dot, st, wait, btnOn, btnOff;
   var frames=0, last=Date.now(), ws, live=false, unlocked=false, pw='', qlevel='medium';
   var fileParts=[], fileName='file.bin';
+  var recOn=false, rec=null, recChunks=[], recCanvas=null, recCtx=null, recStream=null;
   function setButtons(){ if(!btnOn) return; btnOn.disabled=live; btnOff.disabled=!live; }
   function setOn(on, msg){
     if(!dot) return;
@@ -207,6 +210,7 @@ button.ghost{background:#263238}
     if(prev && prev.indexOf('blob:')===0) URL.revokeObjectURL(prev);
     frames++;
     setOn(true);
+    paintRec();
   }
   function connect(wantWatch){
     try{ if(ws) ws.close(); }catch(e){}
@@ -274,7 +278,76 @@ button.ghost{background:#263238}
       try{ ws.send(JSON.stringify({type:'watch'})); }catch(e){}
     } else connect(true);
   }
+  function paintRec(){
+    if(!recOn || !recCtx || !img) return;
+    try{
+      var w=img.naturalWidth||0, h=img.naturalHeight||0;
+      if(w<2 || h<2) return;
+      if(recCanvas.width!==w || recCanvas.height!==h){ recCanvas.width=w; recCanvas.height=h; }
+      recCtx.drawImage(img,0,0,w,h);
+    }catch(e){}
+  }
+  function recMime(){
+    var types=['video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'];
+    for(var i=0;i<types.length;i++){
+      try{ if(window.MediaRecorder && MediaRecorder.isTypeSupported(types[i])) return types[i]; }catch(e){}
+    }
+    return 'video/webm';
+  }
+  function recBitrate(){
+    if(qlevel==='high') return 4000000;
+    if(qlevel==='low') return 800000;
+    return 2000000;
+  }
+  function markRecBtn(){
+    var b=document.getElementById('btn_rec');
+    if(!b) return;
+    b.textContent=recOn?'إيقاف التسجيل':'تسجيل فيديو';
+    b.style.background=recOn?'#c62828':'#d84315';
+  }
+  function startRec(){
+    if(recOn) return;
+    if(!live){ alert('شغّل الكاميرا أولاً'); return; }
+    if(typeof MediaRecorder==='undefined'){ alert('المتصفح لا يدعم تسجيل الفيديو'); return; }
+    recCanvas=document.createElement('canvas');
+    recCtx=recCanvas.getContext('2d');
+    var w=(img && img.naturalWidth)||0, h=(img && img.naturalHeight)||0;
+    if(w<2) w=qlevel==='high'?1920:qlevel==='low'?640:1280;
+    if(h<2) h=qlevel==='high'?1080:qlevel==='low'?360:720;
+    recCanvas.width=w; recCanvas.height=h;
+    try{ if(img) recCtx.drawImage(img,0,0,w,h); }catch(e){}
+    recStream=recCanvas.captureStream(12);
+    recChunks=[];
+    var mime=recMime();
+    try{ rec=new MediaRecorder(recStream,{mimeType:mime,videoBitsPerSecond:recBitrate()}); }
+    catch(e){
+      try{ rec=new MediaRecorder(recStream); }
+      catch(e2){ alert('تعذر بدء التسجيل'); return; }
+    }
+    rec.ondataavailable=function(ev){ if(ev.data && ev.data.size) recChunks.push(ev.data); };
+    rec.onstop=function(){
+      try{
+        if(recChunks.length){
+          var blob=new Blob(recChunks,{type:(rec && rec.mimeType)||'video/webm'});
+          var a=document.createElement('a');
+          a.href=URL.createObjectURL(blob);
+          a.download='video-'+Date.now()+'.webm';
+          document.body.appendChild(a); a.click(); a.remove();
+        }
+      }catch(e){}
+      recChunks=[]; rec=null; recStream=null; recOn=false; markRecBtn();
+    };
+    try{ rec.start(1000); }catch(e){ alert('تعذر بدء التسجيل'); return; }
+    recOn=true;
+    markRecBtn();
+  }
+  function stopRec(){
+    if(!recOn && !rec) return;
+    recOn=false;
+    try{ if(rec && rec.state!=='inactive') rec.stop(); else markRecBtn(); }catch(e){ markRecBtn(); }
+  }
   function stopCam(){
+    stopRec();
     live=false;
     setButtons();
     try{ if(ws && ws.readyState===1) ws.send(JSON.stringify({type:'stop'})); }catch(e){}
@@ -297,6 +370,7 @@ button.ghost{background:#263238}
     document.getElementById('gate').style.display='none';
     document.getElementById('main').style.display='block';
     img=document.getElementById('v');
+    try{ img.onload=function(){ paintRec(); }; }catch(e){}
     fpsEl=document.getElementById('fps');
     dot=document.getElementById('dot');
     st=document.getElementById('st');
@@ -325,6 +399,9 @@ button.ghost{background:#263238}
           document.body.appendChild(a); a.click(); a.remove();
         }
       }catch(e){}
+    };
+    document.getElementById('btn_rec').onclick=function(){
+      if(recOn) stopRec(); else startRec();
     };
     document.getElementById('btn_screen').onclick=function(){
       if(ws && ws.readyState===1){
