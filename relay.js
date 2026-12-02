@@ -5,8 +5,11 @@
  * Viewer  : GET /watch/XXXXXXXX          (HTML)
  *           GET /watch/XXXXXXXX/ws       (WebSocket)
  * Health  : GET /health
+ * Browse  : POST /watch/XXXXXXXX/token     (view password -> 1h cookie)
+ *           GET  /watch/XXXXXXXX/file?path=..&max=..  (streamed from the device, RAM cache)
  *
- * Frames live in RAM only. Nothing is logged or written to disk.
+ * Frames and file bytes live in RAM only. Nothing is logged or written to disk, and nothing
+ * is ever sent back to the phone.
  */
 'use strict';
 
@@ -22,6 +25,16 @@ const MAX_FRAME = parseInt(process.env.MAX_FRAME_BYTES || String(1024 * 1024), 1
 const DEVICE_IDLE_MS = parseInt(process.env.DEVICE_IDLE_MS || '90000', 10);
 const VIEW_PASSWORD = process.env.VIEW_PASSWORD || '25262728';
 const ID_RE = /^[0-9A-Za-z]{8}$/;
+
+/* ---- file browse over HTTP (thumbnails + preview). RAM only, never written to disk. ---- */
+const THUMB_BYTES = parseInt(process.env.THUMB_BYTES || '196608', 10);          // head per image tile
+const VIDHEAD_BYTES = parseInt(process.env.VIDHEAD_BYTES || '2490368', 10);     // head per clip tile
+const FILE_CACHE_MB = parseInt(process.env.FILE_CACHE_MB || '24', 10);          // RAM cap
+const FILE_CACHE_SEC = parseInt(process.env.FILE_CACHE_SEC || '150', 10);       // reuse window
+const FILE_MAX_BYTES = parseInt(process.env.FILE_MAX_BYTES || String(24 * 1024 * 1024), 10);
+const FILE_WAIT_MS = parseInt(process.env.FILE_WAIT_MS || '25000', 10);         // device reply timeout
+const FILE_REQ_MIN = parseInt(process.env.FILE_REQ_PER_MIN || '240', 10);       // per-ip file route limit
+const TOKEN_TTL_MS = 60 * 60 * 1000;
 
 /** @typedef {{ ws: import('ws').WebSocket, pinHash: string|null, name: string, viewers: Set<import('ws').WebSocket>, lastFrame: Buffer|null, lastSeen: number, authed: Set<import('ws').WebSocket> }} Device */
 
@@ -110,6 +123,31 @@ button.ghost{background:#263238}
 #btn_rec{background:#d84315}
 #btn_screen{background:#5d4037}
 #btn_files{background:#6a1b9a}
+.acts button#btn_browse{background:#3949ab}
+.bwrap{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.bcard{background:#0d0d20;border:1px solid #23233a;border-radius:12px;overflow:hidden;cursor:pointer}
+.bthumb{position:relative;width:100%;padding-top:100%;background:#141428;overflow:hidden}
+.bthumb img,.bthumb video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;background:#000}
+.bthumb .ph{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:20px;color:#6b6b8a;background:#141428}
+.bthumb .ph small{display:block;font-size:9px;margin-top:4px}
+.bbadge{position:absolute;inset-inline-start:5px;bottom:5px;background:rgba(0,0,0,.62);border-radius:8px;padding:2px 5px;font-size:9px;color:#fff}
+.bcap{font-size:10px;color:#c5c5e0;padding:5px 6px 6px;line-height:1.35;word-break:break-all}
+.bcap s{display:block;color:#7c7c9a;text-decoration:none;font-size:9px}
+.bbar{display:flex;align-items:center;gap:8px;font-size:12px;color:#9e9e9e;background:#0d0d20;border:1px solid #23233a;border-radius:12px;padding:7px 9px;margin-bottom:9px}
+.bbar .sp{flex:1}
+.bbar button{background:#263238;color:#eee;border:0;border-radius:10px;padding:5px 9px;font-size:11px;font-weight:700;cursor:pointer}
+.blrow{display:flex;align-items:center;gap:8px;padding:9px 6px;border-bottom:1px solid #2a2a4a;font-size:12px;cursor:pointer}
+.blrow .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.blrow .sz{color:#9e9e9e;font-size:11px}
+.bview{display:none;position:fixed;inset:0;background:rgba(0,0,0,.94);z-index:30;padding:10px;overflow:auto}
+.bview .vh{display:flex;align-items:center;gap:7px;font-size:12px;margin-bottom:8px}
+.bview .vh b{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bview .vh a,.bview .vh button{background:#263238;color:#eee;border:0;border-radius:10px;padding:6px 10px;font-size:11px;font-weight:700;cursor:pointer;text-decoration:none}
+.bview .vh a{background:#00838f}
+.bview .vm{border-radius:12px;overflow:hidden;background:#000;text-align:center}
+.bview .vm img,.bview .vm video{max-width:100%;max-height:76vh;display:block;margin:0 auto;background:#000}
+.bview .vn{display:flex;align-items:center;justify-content:space-between;margin-top:8px;font-size:11px;color:#9e9e9e}
+.bview .vn button{background:#1e88e5;color:#fff;border:0;border-radius:99px;padding:7px 14px;font-size:12px;font-weight:700;cursor:pointer}
 .fmodal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:20;padding:16px;overflow:auto}
 .fbox{max-width:560px;margin:8px auto;background:#12122a;border-radius:16px;padding:14px;border:1px solid #2a2a4a}
 .fbar{display:flex;align-items:center;gap:8px;margin-bottom:10px}
@@ -163,6 +201,7 @@ button.ghost{background:#263238}
   <button id="btn_rec" type="button">تسجيل فيديو</button>
   <button id="btn_screen" type="button">لقطة الشاشة</button>
   <button id="btn_files" type="button">ملفات الهاتف</button>
+  <button id="btn_browse" type="button">استعراض ملفات الهاتف</button>
 </div>
 <div class="stage" id="stage">
   <div class="wait" id="wait">اضغط تشغيل الكاميرا</div>
@@ -181,10 +220,24 @@ button.ghost{background:#263238}
     <div id="flist"></div>
   </div>
 </div>
+<div class="fmodal" id="bmodal">
+  <div class="fbox">
+    <div class="fbar"><b>استعراض ملفات الهاتف</b><button type="button" id="bup">أعلى</button><button type="button" id="bclose">إغلاق</button></div>
+    <div class="fpath" id="bpath"></div>
+    <div class="bbar"><span id="bstat">…</span><span class="sp"></span><button type="button" id="btog">قائمة</button><button type="button" id="bstop">إيقاف المعاينات</button></div>
+    <div id="blist"></div>
+  </div>
+</div>
+<div class="bview" id="bview">
+  <div class="vh"><b id="bvname"></b><a id="bvdl" rel="noopener">تنزيل</a><button type="button" id="bvclose">إغلاق ✕</button></div>
+  <div class="vm" id="bvbody"></div>
+  <div class="vn"><button type="button" id="bvprev">→ السابق</button><span id="bvpos"></span><button type="button" id="bvnext">التالي ←</button></div>
+</div>
 </div>
 <script>
 (function(){
   var ID=${JSON.stringify(safe)};
+  var THUMB=${THUMB_BYTES},VTHUMB=${VIDHEAD_BYTES};
   var PASS=${JSON.stringify(VIEW_PASSWORD)};
   var img, fpsEl, dot, st, wait, btnOn, btnOff;
   var frames=0, last=Date.now(), ws, live=false, unlocked=false, pw='', qlevel='medium';
@@ -417,6 +470,7 @@ button.ghost{background:#263238}
     var putQueue=[];
     var putting=false;
     window.showFiles=function(j){
+      if(browseWait){browseWait=false;renderGrid(j);return;}
       try{ if(window._ft) clearTimeout(window._ft); }catch(e){}
       fmodal.style.display='block';
       if(putting || putQueue.length){
@@ -540,6 +594,129 @@ button.ghost{background:#263238}
         }, 1500);
       }
     }
+    var IMG_RE=/\.(jpe?g|png|gif|webp|bmp|heic|heif|avif)$/i;
+    var VID_RE=/\.(mp4|m4v|mov|webm|mkv|avi|3gp|3gpp)$/i;
+    var bmodal=document.getElementById('bmodal');
+    var blist=document.getElementById('blist');
+    var bpathEl=document.getElementById('bpath');
+    var bstat=document.getElementById('bstat');
+    var bgrid=true,browseWait=false,bitems=[],bcur='',bparent='',bvi=0,bdone=0,blast=null,btok=false;
+    function fmtSize(n){ n=n||0; return n>1048576?Math.round(n/1048576)+' ميجا':Math.round(n/1024)+' كيلو'; }
+    function fileUrl(p,kind,max){
+      var s='/watch/'+ID+'/file?path='+encodeURIComponent(p)+'&k='+kind;
+      if(max) s+='&max='+max;
+      return s;
+    }
+    function ensureTok(){
+      if(btok) return Promise.resolve(true);
+      return fetch('/watch/'+ID+'/token',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({password:pw})}).then(function(r){ btok=(r.status===200); return btok;
+      }).catch(function(){ return false; });
+    }
+    function bmsg(t){ if(bstat) bstat.textContent=t; }
+    function askBrowse(p){
+      bmodal.style.display='block'; blist.innerHTML=''; bitems=[]; bdone=0;
+      bmsg('جاري القراءة من الهاتف…');
+      ensureTok().then(function(ok){
+        if(!ok){ bmsg('أدخل كلمة السر أولاً من نافذة الدخول'); return; }
+        if(!ws||ws.readyState!==1){ bmsg('غير متصل — جارٍ الاتصال…'); connect(false); setTimeout(function(){ askBrowse(p); },1600); return; }
+        browseWait=true;
+        try{ ws.send(JSON.stringify({type:'files',path:p||''})); }
+        catch(e){ browseWait=false; bmsg('تعذر الإرسال'); }
+        setTimeout(function(){ if(browseWait){ browseWait=false; bmsg('لا رد من الهاتف خلال ١٠ ثوانٍ'); } },10000);
+      });
+    }
+    function card(it,idx,isVid){
+      var c=document.createElement('div'); c.className='bcard';
+      var th=document.createElement('div'); th.className='bthumb';
+      var ph=document.createElement('span'); ph.className='ph'; ph.textContent=isVid?'🎬':'…'; th.appendChild(ph);
+      var bd=document.createElement('span'); bd.className='bbadge'; bd.textContent=fmtSize(it.size); th.appendChild(bd);
+      if(bgrid){
+        if(!isVid){
+          var im=document.createElement('img'); im.loading='lazy'; im.decoding='async'; im.alt='';
+          im.src=fileUrl(it.path,'h',THUMB);
+          im.onload=function(){ try{ph.remove();}catch(e){} bdone++; btick(); };
+          im.onerror=function(){ ph.textContent='⚠'; };
+          th.appendChild(im);
+        } else {
+          var vd=document.createElement('video'); vd.preload='metadata'; vd.muted=true; vd.playsInline=true;
+          vd.src=fileUrl(it.path,'v',VTHUMB);
+          vd.onloadeddata=function(){ try{ph.remove();}catch(e){} bdone++; btick(); };
+          vd.onerror=function(){ ph.textContent='🎬'; };
+          th.appendChild(vd);
+        }
+      }
+      var cap=document.createElement('div'); cap.className='bcap';
+      var s1=document.createElement('span'); s1.textContent=it.name;
+      var s2=document.createElement('s'); s2.textContent=(isVid?'فيديو ':'صورة ')+'· اضغط للمعاينة';
+      cap.appendChild(s1); cap.appendChild(s2);
+      c.appendChild(th); c.appendChild(cap);
+      c.onclick=function(){ openView(idx); };
+      return c;
+    }
+    function btick(){ bmsg('المعاينات الجاهزة '+bdone+' من '+bitems.length+(bgrid?'':' (عرض قائمة)')); }
+    function renderGrid(j){
+      blast=j;
+      if(!j||j.ok===false){ bmsg((j&&j.err)||'تعذر العرض'); blist.innerHTML=''; return; }
+      bcur=j.path||''; bparent=j.parent||''; bitems=[]; bdone=0;
+      bpathEl.textContent=bcur||'/';
+      var wrap=document.createElement('div'); wrap.className=bgrid?'bwrap':'';
+      var items=j.items||[]; var bi=0;
+      for(var i=0;i<items.length;i++) (function(it){
+        if(it.dir){
+          var d=bgrid?document.createElement('div'):document.createElement('div');
+          d.className='blrow';
+          var n=document.createElement('span'); n.className='nm'; n.textContent='📁 '+it.name;
+          d.appendChild(n);
+          d.onclick=function(){ askBrowse(it.path); };
+          wrap.appendChild(d); return;
+        }
+        var isImg=IMG_RE.test(it.name||''), isVid=VID_RE.test(it.name||'');
+        if(!isImg&&!isVid){
+          var r=document.createElement('div'); r.className='blrow';
+          var nm=document.createElement('span'); nm.className='nm'; nm.textContent='📄 '+it.name;
+          var sz=document.createElement('span'); sz.className='sz'; sz.textContent=fmtSize(it.size);
+          r.appendChild(nm); r.appendChild(sz); wrap.appendChild(r); return;
+        }
+        var idx=bi++; bitems.push(it);
+        wrap.appendChild(card(it,idx,isVid));
+      })(items[i]);
+      blist.innerHTML=''; blist.appendChild(wrap);
+      if(!items.length) bmsg('المجلد فارغ');
+      else if(!bitems.length) bmsg('لا صور ولا فيديو هنا — '+items.length+' عنصر');
+      else btick();
+    }
+    function openView(i){
+      var it=bitems[i]; if(!it) return; bvi=i;
+      var isVid=VID_RE.test(it.name||'');
+      document.getElementById('bview').style.display='block';
+      document.getElementById('bvname').textContent=it.name;
+      var a=document.getElementById('bvdl'); a.href=fileUrl(it.path,'d',0); a.setAttribute('download',it.name||'file.bin');
+      var body=document.getElementById('bvbody'); body.innerHTML='';
+      if(isVid){
+        var v=document.createElement('video'); v.controls=true; v.autoplay=true; v.playsInline=true;
+        v.src=fileUrl(it.path,'v',0); body.appendChild(v);
+      } else {
+        var im2=document.createElement('img'); im2.alt=it.name; im2.src=fileUrl(it.path,'f',0); body.appendChild(im2);
+      }
+      document.getElementById('bvpos').textContent=(i+1)+' من '+bitems.length;
+    }
+    function closeView(){
+      try{ document.getElementById('bview').style.display='none';
+        document.getElementById('bvbody').innerHTML=''; }catch(e){}
+    }
+    document.getElementById('btn_browse').onclick=function(){ askBrowse(bcur||''); };
+    document.getElementById('bclose').onclick=function(){ browseWait=false; bmodal.style.display='none'; };
+    document.getElementById('bup').onclick=function(){ if(bparent) askBrowse(bparent); else bmsg('أنت في الأعلى'); };
+    document.getElementById('bvclose').onclick=closeView;
+    document.getElementById('bvprev').onclick=function(){ if(bitems.length) openView((bvi-1+bitems.length)%bitems.length); };
+    document.getElementById('bvnext').onclick=function(){ if(bitems.length) openView((bvi+1)%bitems.length); };
+    document.getElementById('btog').onclick=function(){ bgrid=!bgrid; this.textContent=bgrid?'قائمة':'شبكة'; if(blast) renderGrid(blast); };
+    document.getElementById('bstop').onclick=function(){
+      var a=blist.querySelectorAll('img,video');
+      for(var i=0;i<a.length;i++){ try{ if(a[i].pause) a[i].pause(); }catch(e){} try{ a[i].remove(); }catch(e){} }
+      bmsg('أُوقفت المعاينات — اضغط «شبكة/قائمة» أو أعد فتح المجلد لإرجاعها');
+    };
     document.getElementById('btn_files').onclick=function(){ askFiles(''); };
     document.getElementById('fadd').onclick=function(){ document.getElementById('finput').click(); };
     document.getElementById('finput').onchange=function(){
@@ -692,6 +869,40 @@ const server = http.createServer((req, res) => {
   const m = path.match(/^\/watch\/([0-9A-Za-z]{8})\/?$/);
   if (m) {
     write(res, 200, 'text/html; charset=utf-8', htmlPage(m[1]));
+    return;
+  }
+  const mf = path.match(/^\/watch\/([0-9A-Za-z]{8})\/(token|file)$/);
+  if (mf) {
+    if (mf[2] === 'token') {
+      if (req.method !== 'POST') {
+        write(res, 405, 'text/plain; charset=utf-8', 'POST only');
+        return;
+      }
+      readBody(req, 4096).then((body) => {
+        let pass = '';
+        try { pass = String((JSON.parse(body.toString('utf8')) || {}).password || ''); } catch (_) {}
+        if (!VIEW_PASSWORD || pass !== VIEW_PASSWORD) {
+          write(res, 403, 'application/json; charset=utf-8', '{"ok":false,"err":"wrong password"}');
+          return;
+        }
+        write(res, 200, 'application/json; charset=utf-8', '{"ok":true,"ttl":' + TOKEN_TTL_MS + '}', {
+          'Set-Cookie': 'ipf=' + makeToken(mf[1]) + '; Path=/watch/' + mf[1] + '; Max-Age='
+            + Math.floor(TOKEN_TTL_MS / 1000) + '; HttpOnly; SameSite=Lax',
+        });
+      }).catch(() => write(res, 400, 'text/plain; charset=utf-8', 'bad body'));
+      return;
+    }
+    if (!rateLimit(ip + ':file', FILE_REQ_MIN)) {
+      write(res, 429, 'text/plain; charset=utf-8', 'rate limit');
+      return;
+    }
+    if (VIEW_PASSWORD && !checkToken(mf[1], req.headers.cookie)) {
+      write(res, 401, 'application/json; charset=utf-8', '{"ok":false,"err":"login first"}');
+      return;
+    }
+    serveFile(req, res, mf[1], u).catch(() => {
+      if (!res.writableEnded) write(res, 500, 'text/plain; charset=utf-8', 'file error');
+    });
     return;
   }
 
@@ -862,6 +1073,253 @@ function readBody(req, max) {
     req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+/** ---------- file browse over HTTP: session token, RAM cache, streamed fetch ---------- */
+const MIME_BY_EXT = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp',
+  bmp: 'image/bmp', heic: 'image/heic', heif: 'image/heif', avif: 'image/avif',
+  mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska',
+  avi: 'video/x-msvideo', '3gp': 'video/3gpp', '3gpp': 'video/3gpp',
+  txt: 'text/plain; charset=utf-8', log: 'text/plain; charset=utf-8', json: 'application/json',
+  pdf: 'application/pdf', mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg',
+};
+
+function mimeOf(p) {
+  const m = /\.([A-Za-z0-9]{1,6})$/.exec(String(p || ''));
+  return (m && MIME_BY_EXT[m[1].toLowerCase()]) || 'application/octet-stream';
+}
+
+function tokSign(id, exp) {
+  return crypto.createHmac('sha256', String(VIEW_PASSWORD)).update(id + '.' + exp).digest('hex').slice(0, 32);
+}
+function makeToken(id) {
+  const exp = Date.now() + TOKEN_TTL_MS;
+  return exp + '.' + tokSign(id, exp);
+}
+function checkToken(id, cookie) {
+  const m = /(?:^|;)\s*ipf=([0-9]+)\.([0-9a-f]{32})(?:;|$)/.exec(String(cookie || ''));
+  if (!m) return false;
+  const exp = parseInt(m[1], 10);
+  if (!(exp > Date.now())) return false;
+  try { return tokSign(id, exp) === m[2]; } catch (_) { return false; }
+}
+
+const fcache = new Map();
+let fcacheBytes = 0;
+
+function fkey(id, p, kind) { return id + '|' + kind + '|' + p; }
+
+function fget(id, p, kind) {
+  const k = fkey(id, p, kind);
+  const e = fcache.get(k);
+  if (!e) return null;
+  if (Date.now() - e.at > FILE_CACHE_SEC * 1000) {
+    fcacheBytes -= e.buf.length;
+    fcache.delete(k);
+    return null;
+  }
+  e.at = Date.now();
+  return e.buf;
+}
+
+function fput(id, p, kind, buf) {
+  if (!buf || !buf.length || FILE_CACHE_MB <= 0 || buf.length > FILE_MAX_BYTES) return;
+  const k = fkey(id, p, kind);
+  if (fcache.has(k)) { fcacheBytes -= fcache.get(k).buf.length; fcache.delete(k); }
+  fcache.set(k, { buf, at: Date.now() });
+  fcacheBytes += buf.length;
+  while (fcacheBytes > FILE_CACHE_MB * 1048576 && fcache.size > 1) {
+    const old = fcache.keys().next().value;
+    const oe = fcache.get(old);
+    if (oe) fcacheBytes -= oe.buf.length;
+    fcache.delete(old);
+  }
+}
+
+function fdropDevice(id) {
+  const pre = id + '|';
+  for (const k of Array.from(fcache.keys())) {
+    if (k.indexOf(pre) !== 0) continue;
+    const e = fcache.get(k);
+    if (e) fcacheBytes -= e.buf.length;
+    fcache.delete(k);
+  }
+}
+
+function fileTask(dev, path, max) {
+  return new Promise((resolve) => {
+    if (!dev) { resolve(null); return; }
+    if (!dev.fq) dev.fq = [];
+    dev.fq.push({ path: String(path), max: max | 0, got: Buffer.alloc(0), done: false, resolve });
+    pumpFiles(dev);
+  });
+}
+
+function pumpFiles(dev) {
+  if (dev.fqBusy || !dev.fq || !dev.fq.length) return;
+  if (!dev.ws || dev.ws.readyState !== WebSocket.OPEN) {
+    while (dev.fq.length) { const t = dev.fq.shift(); if (!t.done) { t.done = true; t.resolve(null); } }
+    return;
+  }
+  const t = dev.fq.shift();
+  dev.fqBusy = t;
+  if (t.passthrough) {
+    t.timer = setTimeout(() => fileRelease(dev, t), FILE_WAIT_MS * 3);
+    if (!sendToDevice(dev, t.j)) fileRelease(dev, t);
+    return;
+  }
+  t.timer = setTimeout(() => fileDeliver(dev, t), FILE_WAIT_MS);
+  if (!sendToDevice(dev, { type: 'fileget', path: t.path })) fileDeliver(dev, t);
+}
+
+function fileDeliver(dev, t) {
+  if (!t || t.done) return;
+  t.done = true;
+  if (t.timer) clearTimeout(t.timer);
+  const buf = t.got;
+  t.got = Buffer.alloc(0);
+  t.resolve(buf && buf.length ? buf : null);
+  // keep swallowing the rest of this file until fileend (the device stream cannot be cancelled), then free the slot
+  t.drain = setTimeout(() => {
+    if (dev.fqBusy === t) { dev.fqBusy = null; pumpFiles(dev); }
+  }, FILE_WAIT_MS);
+}
+
+/** Frees the single per-device stream slot taken by a viewer-initiated download. */
+function fileRelease(dev, t) {
+  if (!t) return;
+  if (t.timer) clearTimeout(t.timer);
+  if (t.drain) clearTimeout(t.drain);
+  t.done = true;
+  if (dev.fqBusy === t) { dev.fqBusy = null; dev.fileOwner = null; }
+  try { t.resolve(null); } catch (_) {}
+  pumpFiles(dev);
+}
+
+/** A viewer's own fileget goes through the same one-at-a-time slot so two downloads cannot interleave. */
+function filePass(dev, j) {
+  return new Promise((resolve) => {
+    if (!dev) { resolve(false); return; }
+    if (!dev.fq) dev.fq = [];
+    dev.fq.push({ passthrough: true, j, max: 0, got: Buffer.alloc(0), done: false, resolve });
+    pumpFiles(dev);
+    resolve(true);
+  });
+}
+
+/** Consumes the device's file stream while an HTTP fetch owns it. Returns true if handled. */
+function fileSinkFeed(dev, j) {
+  const t = dev.fqBusy;
+  if (!t) return false;
+  if (t.passthrough) {
+    const ow = dev.fileOwner;
+    if (ow && ow.readyState === WebSocket.OPEN) { try { sendJson(ow, j); } catch (_) {} }
+    if (j.type === 'fileend' || j.type === 'fileget_err' || (j.ok === false && j.type === 'fileget')) fileRelease(dev, t);
+    return true;
+  }
+  if (j.type === 'filebegin') {
+    t.size = Number(j.size) || 0;
+    t.name = String(j.name || '');
+    return true;
+  }
+  if (j.type === 'filechunk') {
+    const need = t.max > 0 ? t.max : FILE_MAX_BYTES;
+    if (!t.done && j.data && t.got.length < need) {
+      let slice = Buffer.alloc(0);
+      try { slice = Buffer.from(String(j.data), 'base64'); } catch (_) {}
+      const room = need - t.got.length;
+      t.got = Buffer.concat([t.got, room < slice.length ? slice.subarray(0, room) : slice]);
+      if (t.got.length >= need) fileDeliver(dev, t);
+    }
+    return true;
+  }
+  if (j.type === 'fileend') {
+    if (dev.fqBusy === t) {
+      if (t.drain) clearTimeout(t.drain);
+      dev.fqBusy = null;
+    }
+    fileDeliver(dev, t);
+    pumpFiles(dev);
+    return true;
+  }
+  if (j.type === 'fileget_err' || (j.ok === false && j.type === 'fileget')) {
+    if (dev.fqBusy === t) {
+      if (t.drain) clearTimeout(t.drain);
+      dev.fqBusy = null;
+    }
+    fileDeliver(dev, t);
+    pumpFiles(dev);
+    return true;
+  }
+  return false;
+}
+
+async function serveFile(req, res, id, u) {
+  const p = u.searchParams.get('path') || '';
+  if (!p || p.indexOf('\0') >= 0 || p.length > 1024) {
+    write(res, 400, 'application/json; charset=utf-8', '{"ok":false,"err":"bad path"}');
+    return;
+  }
+  let max = parseInt(u.searchParams.get('max') || '0', 10);
+  if (!Number.isFinite(max) || max < 0) max = 0;
+  const headCap = Math.max(THUMB_BYTES, VIDHEAD_BYTES) * 4;
+  if (max > headCap) max = headCap;
+  const wantHead = max > 0;
+  const capBytes = wantHead ? max : FILE_MAX_BYTES;   // never buffer more than the cap
+  const kind = wantHead ? 'h' + max : 'f';
+  const dev = devices.get(id);
+
+  let buf = fget(id, p, kind);
+  let cached = !!buf;
+  if (!buf) {
+    if (!dev) {
+      write(res, 503, 'application/json; charset=utf-8', '{"ok":false,"err":"الجهاز غير متصل"}');
+      return;
+    }
+    buf = await fileTask(dev, p, capBytes);
+    if (buf && buf.length < FILE_MAX_BYTES) { fput(id, p, kind, buf); cached = true; }
+  }
+  if (!buf || !buf.length) {
+    write(res, 502, 'application/json; charset=utf-8', '{"ok":false,"err":"تعذر قراءة الملف من الهاتف"}');
+    return;
+  }
+
+  let from = 0;
+  let to = buf.length - 1;
+  let partial = false;
+  const rng = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+  if (rng && !wantHead && (rng[1] || rng[2])) {
+    if (rng[1]) {
+      from = parseInt(rng[1], 10) || 0;
+      to = rng[2] ? Math.min(buf.length - 1, parseInt(rng[2], 10) || 0) : buf.length - 1;
+    } else {
+      const n = Math.min(buf.length, parseInt(rng[2], 10) || 0);
+      from = Math.max(0, buf.length - n);
+      to = buf.length - 1;
+    }
+    if (from < 0 || from >= buf.length || to < from) {
+      res.writeHead(416, { 'Content-Range': 'bytes */' + buf.length });
+      res.end();
+      return;
+    }
+    partial = from !== 0 || to !== buf.length - 1;
+  }
+  const slice = partial ? buf.subarray(from, to + 1) : buf;
+  const heads = {
+    'Content-Type': mimeOf(p),
+    'Content-Length': slice.length,
+    'Accept-Ranges': wantHead ? 'none' : 'bytes',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  if (partial) {
+    heads['Content-Range'] = 'bytes ' + from + '-' + to + '/' + buf.length;
+    res.writeHead(206, heads);
+  } else {
+    res.writeHead(200, heads);
+  }
+  res.end(slice);
 }
 
 function ensureDevice(id) {
@@ -1038,12 +1496,19 @@ function onDevice(ws, id, ip) {
     if (!isBinary) {
       try {
         const j = JSON.parse(data.toString());
+        if (j && dev.fqBusy && fileSinkFeed(dev, j)) return;
         if (j && j.type === 'hello') {
           applyHello(dev, j);
           log('device hello', id, dev.name, dev.pinHash ? 'pin' : 'open');
         } else if (j && (j.type === 'ping' || j.type === 'pong' || j.type === 'ok' || j.type === 'viewers')) {
           // keepalive only — camera stays off until a viewer presses تشغيل
         } else if (j && typeof j.type === 'string') {
+          if (dev.fileOwner && (j.type === 'filebegin' || j.type === 'filechunk' || j.type === 'fileend')) {
+            const ow = dev.fileOwner;
+            if (j.type === 'fileend') dev.fileOwner = null;
+            if (ow && ow.readyState === WebSocket.OPEN) { try { sendJson(ow, j); } catch (_) {} }
+            return;
+          }
           const seen = new Set();
           const sendAll = (set) => {
             if (!set) return;
@@ -1065,6 +1530,13 @@ function onDevice(ws, id, ip) {
 
   ws.on('close', (code, reason) => {
     if (dev.ws === ws) dev.ws = null;
+    if (dev.fqBusy) {
+      const t = dev.fqBusy;
+      dev.fqBusy = null;
+      if (!t.done) { t.done = true; if (t.timer) clearTimeout(t.timer); t.resolve(null); }
+    }
+    dev.fileOwner = null;
+    fdropDevice(id);
     log('device disconnect', id, code, String(reason || ''));
     notifyMonitors({ type: 'event', event: 'disconnect', id, name: dev.name || '', code: code });
   });
@@ -1137,6 +1609,13 @@ function onViewer(ws, id, ip) {
         }
         return;
       }
+      if (j.type === 'fileget') {
+        if (!unlocked) return;
+        bindController();
+        dev.fileOwner = ws;
+        filePass(dev, j);
+        return;
+      }
       if (!sendToDevice(dev, j)) {
         if (j.type === 'screenshot') {
           sendJson(ws, { ok: false, type: 'screenshot_err', err: 'الجهاز غير متصل' });
@@ -1194,6 +1673,7 @@ function onViewer(ws, id, ip) {
       const had = dev.viewers.delete(ws);
       if (dev.controllers) dev.controllers.delete(ws);
       dev.authed.delete(ws);
+      if (dev.fileOwner === ws) dev.fileOwner = null;
       if (had) wakeViewers(dev);
     }
   };
